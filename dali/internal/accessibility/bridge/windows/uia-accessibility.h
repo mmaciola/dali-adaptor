@@ -57,6 +57,16 @@ bool HandleGetObject(uintptr_t window, uintptr_t wParam, intptr_t lParam, intptr
  */
 void ExecuteSyncRequest(uintptr_t token);
 
+/**
+ * @brief Tells UI Automation that a DALi window is going away.
+ *
+ * Must be called while handling WM_DESTROY, so that clients release the providers of the
+ * window and stop sending requests to it.
+ *
+ * @param[in] window The HWND being destroyed
+ */
+void HandleWindowDestroyed(uintptr_t window);
+
 } //namespace DALI_NAMESPACE::Accessibility::Uia
 
 #endif // DALI_INTERNAL_ACCESSIBILITY_UIA_ACCESSIBILITY_H

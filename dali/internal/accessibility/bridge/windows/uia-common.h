@@ -27,12 +27,41 @@
 #include <uiautomation.h>
 #include <functional>
 #include <string>
+#include <vector>
+
+// The Win32 headers define macros that collide with DALi identifiers
+// (Dali::Integration::Log::ERROR, State::OPAQUE, Dali::EnvironmentVariable::GetEnvironmentVariable).
+#ifdef ERROR
+#undef ERROR
+#endif
+#ifdef OPAQUE
+#undef OPAQUE
+#endif
+#ifdef TRANSPARENT
+#undef TRANSPARENT
+#endif
+#ifdef GetEnvironmentVariable
+#undef GetEnvironmentVariable
+#endif
 
 // INTERNAL INCLUDES
 #include <dali/internal/accessibility/bridge/windows/uia-accessibility.h>
 
 namespace DALI_NAMESPACE::Accessibility::Uia
 {
+/**
+ * @brief UIA_E_ELEMENTNOTAVAILABLE as an HRESULT.
+ *
+ * The SDK defines the UIA error codes as unsigned literals, which do not convert to HRESULT
+ * without a narrowing conversion.
+ */
+constexpr HRESULT ELEMENT_NOT_AVAILABLE = static_cast<HRESULT>(UIA_E_ELEMENTNOTAVAILABLE);
+
+/**
+ * @brief UIA_E_INVALIDOPERATION as an HRESULT.
+ */
+constexpr HRESULT INVALID_OPERATION = static_cast<HRESULT>(UIA_E_INVALIDOPERATION);
+
 /**
  * @brief Reference counted base class for the UI Automation provider objects.
  *
@@ -54,6 +83,16 @@ public:
    */
   ULONG InternalRelease();
 
+  /**
+   * @brief Increments the reference count unless the object is already being destroyed.
+   *
+   * Used by caches that hold a provider without owning it: the last Release() may race
+   * with a lookup on another thread.
+   *
+   * @return True when a reference was taken
+   */
+  bool TryAddRef();
+
 protected:
   ComObject()          = default;
   virtual ~ComObject() = default;
@@ -64,7 +103,7 @@ protected:
   ComObject& operator=(ComObject&&)      = delete;
 
 private:
-  LONG mReferenceCount{1};
+  volatile LONG mReferenceCount{1};
 };
 
 /**
@@ -74,6 +113,15 @@ private:
  * @return The BSTR, which the caller owns, or nullptr when @p utf8 is empty or malformed
  */
 BSTR MakeBstr(const std::string& utf8);
+
+/**
+ * @brief Converts a UTF-16 string to UTF-8.
+ *
+ * @param[in] wide The string to convert, which need not be null terminated
+ * @param[in] length The number of UTF-16 code units, or -1 for a null terminated string
+ * @return The UTF-8 string
+ */
+std::string ToUtf8(const wchar_t* wide, int length);
 
 /**
  * @brief Stores a UTF-8 string in a VARIANT as VT_BSTR.
@@ -104,6 +152,22 @@ void MakeVariantBool(bool boolean, VARIANT* value);
 void MakeVariantInt(int integer, VARIANT* value);
 
 /**
+ * @brief Stores a floating point number in a VARIANT as VT_R8.
+ *
+ * @param[in] number The value to store
+ * @param[out] value The variant to fill in
+ */
+void MakeVariantDouble(double number, VARIANT* value);
+
+/**
+ * @brief Stores a COM object in a VARIANT as VT_UNKNOWN, taking over its reference.
+ *
+ * @param[in] object The object, or nullptr for VT_EMPTY
+ * @param[out] value The variant to fill in
+ */
+void MakeVariantUnknown(IUnknown* object, VARIANT* value);
+
+/**
  * @brief Builds the SAFEARRAY of VT_I4 that GetRuntimeId() has to return.
  *
  * @param[in] values The runtime id elements
@@ -114,31 +178,39 @@ void MakeVariantInt(int integer, VARIANT* value);
 HRESULT MakeRuntimeId(const int* values, int count, SAFEARRAY** result);
 
 /**
- * @brief Remembers the window that serves accessibility requests.
+ * @brief Builds a SAFEARRAY of VT_UNKNOWN, taking over a reference to every element.
  *
- * The window identifies the event thread: requests arriving on an RPC thread are
- * marshalled to it, because the DALi scene graph may only be read on the event thread.
- *
- * @param[in] window The window that answered WM_GETOBJECT
+ * @param[in] objects The elements; null entries are skipped
+ * @param[out] result The resulting safe array, which the caller owns
+ * @return S_OK on success, E_OUTOFMEMORY otherwise
  */
-void SetProviderWindow(HWND window);
+HRESULT MakeUnknownArray(const std::vector<IUnknown*>& objects, SAFEARRAY** result);
 
 /**
- * @brief Gets the window that serves accessibility requests.
- * @return The window, or nullptr before the first WM_GETOBJECT was answered
+ * @brief Builds a SAFEARRAY of VT_R8.
+ *
+ * @param[in] values The elements
+ * @param[out] result The resulting safe array, which the caller owns
+ * @return S_OK on success, E_OUTOFMEMORY otherwise
  */
-HWND GetProviderWindow();
+HRESULT MakeDoubleArray(const std::vector<double>& values, SAFEARRAY** result);
 
 /**
- * @brief Runs @p function on the DALi event thread and returns its result.
+ * @brief Runs @p function on the thread that owns @p window and returns its result.
  *
- * When the caller already runs on the event thread, @p function is invoked directly.
+ * All DALi windows are owned by the event thread, which is the only thread allowed to read
+ * the scene graph. When the caller already runs there, @p function is invoked directly.
  *
+ * The function is guaranteed not to run after this returns: a request the event thread
+ * has not picked up in time is cancelled, and one that is already running is waited for.
+ * The function may therefore safely write to the caller's output parameters.
+ *
+ * @param[in] window The window whose thread runs the work
  * @param[in] function The work to run
  * @return The value returned by @p function, or UIA_E_ELEMENTNOTAVAILABLE when the event
  * thread could not be reached
  */
-HRESULT RunOnEventThread(const std::function<HRESULT()>& function);
+HRESULT RunOnEventThread(HWND window, std::function<HRESULT()> function);
 
 } //namespace DALI_NAMESPACE::Accessibility::Uia
 

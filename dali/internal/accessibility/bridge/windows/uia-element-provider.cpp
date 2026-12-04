@@ -19,52 +19,40 @@
 #include <dali/internal/accessibility/bridge/windows/uia-element-provider.h>
 
 // EXTERNAL INCLUDES
+#include <dali/integration-api/string-utils.h>
 #include <dali/public-api/actors/actor.h>
 #include <algorithm>
+#include <cmath>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 // INTERNAL INCLUDES
+#include <dali/devel-api/atspi-interfaces/action.h>
+#include <dali/devel-api/atspi-interfaces/editable-text.h>
+#include <dali/devel-api/atspi-interfaces/selection.h>
+#include <dali/devel-api/atspi-interfaces/text.h>
+#include <dali/devel-api/atspi-interfaces/value.h>
 #include <dali/internal/accessibility/bridge/windows/uia-bridge.h>
 #include <dali/internal/accessibility/bridge/windows/uia-mapping.h>
+#include <dali/internal/accessibility/bridge/windows/uia-text-provider.h>
 
 namespace DALI_NAMESPACE::Accessibility::Uia
 {
 namespace
 {
 using Dali::Devel::Accessibility::CoordinateType;
+using Dali::Integration::Accessibility::RelationType;
 using Dali::Integration::Accessibility::Role;
 using Dali::Integration::Accessibility::State;
 
-/**
- * @brief Creates the fragment that represents @p accessible.
- *
- * @param[in] accessible The accessible to expose
- * @param[in] window The window that hosts the accessible
- * @return The fragment with a reference count of one, or nullptr
- */
-IRawElementProviderFragment* MakeFragment(Accessible* accessible, HWND window)
-{
-  auto owning = ToOwningPtr(accessible);
-  if(!owning)
-  {
-    return nullptr;
-  }
+// Provider cache
+//
+// Looked up on the event thread, but an entry is removed by the provider destructor, which
+// runs wherever the client drops its last reference.
 
-  return static_cast<IRawElementProviderFragment*>(ElementProvider::New(owning, window));
-}
-
-/**
- * @brief Gets the identifier that distinguishes @p accessible from every other element.
- *
- * @param[in] accessible The accessible
- * @return The actor id, or 0 when the accessible has no actor
- */
-int GetElementId(Accessible& accessible)
-{
-  Dali::Actor actor = accessible.GetInternalActor();
-
-  return actor ? actor.GetProperty<int>(Dali::Actor::Property::ID) : 0;
-}
+std::mutex                                     gProvidersMutex;
+std::unordered_map<uint32_t, ElementProvider*> gProviders;
 
 /**
  * @brief Gets the extents of @p accessible in screen coordinates.
@@ -72,10 +60,6 @@ int GetElementId(Accessible& accessible)
  * Accessible::GetExtents(SCREEN) offsets by Window::GetPositionSize(), which on Windows
  * reports the origin of the window frame while the actors are laid out in the client
  * area, so the client origin is resolved here instead.
- *
- * @param[in] accessible The accessible
- * @param[in] window The window that hosts the accessible
- * @return The extents in screen coordinates
  */
 Dali::Bounds GetScreenExtents(Accessible& accessible, HWND window)
 {
@@ -91,14 +75,6 @@ Dali::Bounds GetScreenExtents(Accessible& accessible, HWND window)
   return extents;
 }
 
-/**
- * @brief Checks whether a point lies inside @p extents.
- *
- * @param[in] extents The rectangle, in any coordinate system
- * @param[in] x The horizontal coordinate, in the same system
- * @param[in] y The vertical coordinate, in the same system
- * @return True when the point is inside
- */
 bool Contains(const Dali::Bounds& extents, float x, float y)
 {
   return x >= extents.x && x < extents.x + extents.width &&
@@ -106,24 +82,34 @@ bool Contains(const Dali::Bounds& extents, float x, float y)
 }
 
 /**
+ * @brief Gets the children of @p accessible that can be published.
+ *
+ * A child that is not backed by an actor (a proxy of an embedded AT-SPI tree) has no
+ * provider and is skipped, so that navigation steps over it instead of ending there.
+ */
+std::vector<Accessible*> GetPublishedChildren(Accessible& accessible)
+{
+  std::vector<Accessible*> children = accessible.GetChildren();
+  children.erase(std::remove_if(children.begin(), children.end(), [](Accessible* child)
+  { return GetAccessibleId(child) == 0u; }),
+                 children.end());
+  return children;
+}
+
+/**
  * @brief Finds the deepest visible descendant of @p accessible under a point.
  *
  * Children are visited back to front, because a DALi actor is drawn on top of the
  * siblings that precede it.
- *
- * @param[in] accessible The accessible to search below
- * @param[in] x The horizontal coordinate, in window coordinates
- * @param[in] y The vertical coordinate, in window coordinates
- * @return The descendant under the point, or nullptr when no child covers it
  */
 Accessible* HitTest(Accessible& accessible, float x, float y)
 {
-  std::vector<Accessible*> children = accessible.GetChildren();
+  std::vector<Accessible*> children = GetPublishedChildren(accessible);
 
   for(auto iter = children.rbegin(); iter != children.rend(); ++iter)
   {
     Accessible* child = *iter;
-    if(!child || !child->GetStates()[State::SHOWING])
+    if(!child->GetStates()[State::SHOWING])
     {
       continue;
     }
@@ -138,69 +124,427 @@ Accessible* HitTest(Accessible& accessible, float x, float y)
   return nullptr;
 }
 
-/**
- * @brief Gets the title of @p window.
- *
- * Used as the name of a fragment root whose accessible has none, so that a screen reader
- * still announces something when the window is activated.
- *
- * @param[in] window The window
- * @return The title in UTF-8, or an empty string
- */
 std::string GetWindowTitle(HWND window)
 {
-  const int wideLength = GetWindowTextLengthW(window);
-  if(wideLength <= 0)
+  const int length = GetWindowTextLengthW(window);
+  if(length <= 0)
   {
     return {};
   }
 
-  std::wstring wide(static_cast<size_t>(wideLength) + 1u, 0);
-  const int    copied = GetWindowTextW(window, &wide[0], wideLength + 1);
-  if(copied <= 0)
+  std::wstring title(static_cast<size_t>(length) + 1u, 0);
+  const int    copied = GetWindowTextW(window, &title[0], length + 1);
+
+  return copied > 0 ? ToUtf8(title.data(), copied) : std::string{};
+}
+
+bool IsToggleRole(Role role)
+{
+  return role == Role::CHECK_BOX || role == Role::TOGGLE_BUTTON || role == Role::SWITCH || role == Role::CHECK_MENU_ITEM;
+}
+
+bool IsRadioRole(Role role)
+{
+  return role == Role::RADIO_BUTTON || role == Role::RADIO_MENU_ITEM;
+}
+
+bool IsInvokeRole(Role role)
+{
+  switch(role)
+  {
+    case Role::PUSH_BUTTON:
+    case Role::PUSH_BUTTON_MENU:
+    case Role::MENU_ITEM:
+    case Role::LINK:
+    case Role::ICON:
+    case Role::IMAGE:
+    case Role::LIST_ITEM:
+    case Role::TREE_ITEM:
+    {
+      return true;
+    }
+    default:
+    {
+      return false;
+    }
+  }
+}
+
+/**
+ * @brief Checks whether an element is worth presenting to the user.
+ *
+ * DALi trees contain many anonymous layout containers. UI Automation keeps them in the raw
+ * view but leaves them out of the control view a screen reader walks, as long as they are
+ * not control elements.
+ */
+bool IsControlElement(Accessible& accessible, bool isRoot)
+{
+  if(isRoot)
+  {
+    return true;
+  }
+
+  // The scene camera and similar helpers are not part of the user interface.
+  const Role role = accessible.GetRole();
+  if(role == Role::REDUNDANT_OBJECT)
+  {
+    return false;
+  }
+
+  const auto states = accessible.GetStates();
+  if(states[State::HIGHLIGHTABLE] || states[State::FOCUSABLE])
+  {
+    return true;
+  }
+
+  switch(role)
+  {
+    case Role::INVALID:
+    case Role::UNKNOWN:
+    case Role::FILLER:
+    case Role::PANEL:
+    {
+      return !accessible.GetName().empty();
+    }
+    default:
+    {
+      return true;
+    }
+  }
+}
+
+/**
+ * @brief Runs the action named @p name, falling back to the first action for "activate".
+ *
+ * @return True when an action ran
+ */
+bool DoNamedAction(Accessible& accessible, const std::string& name)
+{
+  auto action = accessible.GetFeature<Action>();
+  if(!action)
+  {
+    return false;
+  }
+
+  const std::size_t count = action->GetActionCount();
+  for(std::size_t index = 0u; index < count; ++index)
+  {
+    if(action->GetActionName(index) == name)
+    {
+      return action->DoAction(index);
+    }
+  }
+
+  if(name == "activate")
+  {
+    for(std::size_t index = 0u; index < count; ++index)
+    {
+      if(action->GetActionName(index) == "accessibilityActivated")
+      {
+        return action->DoAction(index);
+      }
+    }
+  }
+
+  return false;
+}
+
+bool HasAction(Accessible& accessible, const std::string& name)
+{
+  auto action = accessible.GetFeature<Action>();
+  if(!action)
+  {
+    return false;
+  }
+
+  const std::size_t count = action->GetActionCount();
+  for(std::size_t index = 0u; index < count; ++index)
+  {
+    const std::string actionName = action->GetActionName(index);
+    if(actionName == name || (name == "activate" && actionName == "accessibilityActivated"))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+ToggleState GetToggleState(Accessible& accessible)
+{
+  const auto states = accessible.GetStates();
+  if(states[State::INDETERMINATE])
+  {
+    return ToggleState_Indeterminate;
+  }
+  return (states[State::CHECKED] || states[State::PRESSED]) ? ToggleState_On : ToggleState_Off;
+}
+
+ExpandCollapseState GetExpandCollapseState(Accessible& accessible)
+{
+  const auto states = accessible.GetStates();
+  if(!states[State::EXPANDABLE])
+  {
+    return ExpandCollapseState_LeafNode;
+  }
+  return states[State::EXPANDED] ? ExpandCollapseState_Expanded : ExpandCollapseState_Collapsed;
+}
+
+bool IsItemSelected(Accessible& accessible)
+{
+  const auto states = accessible.GetStates();
+  return states[State::SELECTED] || (IsRadioRole(accessible.GetRole()) && states[State::CHECKED]);
+}
+
+/**
+ * @brief Gets the value the Value pattern reports.
+ *
+ * Text is read through the Text interface where there is one, as Accessible::GetValue() is
+ * not guaranteed to hold the whole content. A password is never reported.
+ */
+std::string GetValueString(Accessible& accessible)
+{
+  if(accessible.GetRole() == Role::PASSWORD_TEXT)
   {
     return {};
   }
 
-  const int required = WideCharToMultiByte(CP_UTF8, 0, wide.data(), copied, nullptr, 0, nullptr, nullptr);
-  if(required <= 0)
+  if(auto text = accessible.GetFeature<Text>())
   {
-    return {};
+    return text->GetText(0u, text->GetCharacterCount());
   }
 
-  std::string title(static_cast<size_t>(required), 0);
-  WideCharToMultiByte(CP_UTF8, 0, wide.data(), copied, &title[0], required, nullptr, nullptr);
+  return accessible.GetValue();
+}
 
-  return title;
+bool IsValueReadOnly(Accessible& accessible)
+{
+  const auto states = accessible.GetStates();
+  if(!states[State::ENABLED] || states[State::READ_ONLY])
+  {
+    return true;
+  }
+
+  if(accessible.GetFeature<Value>())
+  {
+    return false;
+  }
+
+  return !accessible.GetFeature<EditableText>() || !states[State::EDITABLE];
+}
+
+/**
+ * @brief Gets the step a range value moves by.
+ */
+double GetSmallChange(Value& value)
+{
+  const double increment = value.GetMinimumIncrement();
+  if(increment > 0.0)
+  {
+    return increment;
+  }
+
+  const double span = value.GetMaximum() - value.GetMinimum();
+  return span > 0.0 ? span / 100.0 : 1.0;
+}
+
+/**
+ * @brief Gets the accessible whose Selection interface manages @p accessible.
+ */
+Accessible* GetSelectionContainer(Accessible& accessible)
+{
+  Accessible* parent = accessible.GetParent();
+  return (parent && parent->GetFeature<Selection>()) ? parent : nullptr;
+}
+
+/**
+ * @brief Gets the index of @p accessible among the children of @p parent.
+ */
+int GetChildIndex(Accessible& parent, Accessible& accessible)
+{
+  std::vector<Accessible*> children = parent.GetChildren();
+  auto                     iter     = std::find(children.begin(), children.end(), &accessible);
+  return iter != children.end() ? static_cast<int>(std::distance(children.begin(), iter)) : -1;
+}
+
+/**
+ * @brief Gets the provider of @p accessible as a fragment, with a reference the caller owns.
+ */
+IRawElementProviderFragment* MakeFragment(Accessible* accessible, HWND window)
+{
+  return static_cast<IRawElementProviderFragment*>(ElementProvider::Get(accessible, window));
 }
 
 } // unnamed namespace
 
-ElementProvider::ElementProvider(const Dali::SharedPtr<Accessible>& accessible, HWND window)
-: mWindow(window),
-  mAccessible(accessible)
-{
-}
+// Cache
 
-ElementProvider* ElementProvider::New(const Dali::SharedPtr<Accessible>& accessible, HWND window)
+ElementProvider* ElementProvider::Get(Accessible* accessible, HWND window)
 {
-  if(!accessible)
+  const uint32_t id = GetAccessibleId(accessible);
+  if(id == 0u)
   {
     return nullptr;
   }
 
-  return new ElementProvider(accessible, window);
+  if(!window)
+  {
+    window = reinterpret_cast<HWND>(GetNativeWindowHandle(accessible));
+    if(!window)
+    {
+      return nullptr;
+    }
+  }
+
+  const bool isRoot = accessible->IsOnRootLevel();
+
+  std::lock_guard<std::mutex> lock(gProvidersMutex);
+
+  auto iter = gProviders.find(id);
+  if(iter != gProviders.end())
+  {
+    ElementProvider* cached = iter->second;
+    if(cached->mWindow == window && cached->mIsRoot == isRoot && cached->TryAddRef())
+    {
+      return cached;
+    }
+  }
+
+  // The new provider's initial reference is handed to the caller; the cache does not own.
+  auto* provider  = new ElementProvider(id, window, isRoot);
+  gProviders[id] = provider;
+  return provider;
 }
 
-Dali::SharedPtr<Accessible> ElementProvider::Lock() const
+void ElementProvider::Disconnect(uint32_t id)
 {
-  return mAccessible.Lock();
+  ElementProvider* provider = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(gProvidersMutex);
+
+    auto iter = gProviders.find(id);
+    if(iter == gProviders.end())
+    {
+      return;
+    }
+
+    if(iter->second->TryAddRef())
+    {
+      provider = iter->second;
+    }
+    gProviders.erase(iter);
+  }
+
+  if(provider)
+  {
+    UiaDisconnectProvider(static_cast<IRawElementProviderSimple*>(provider));
+    provider->Release();
+  }
 }
 
-bool ElementProvider::IsFragmentRoot() const
+void ElementProvider::DisconnectAll()
 {
-  return false;
+  {
+    std::lock_guard<std::mutex> lock(gProvidersMutex);
+    gProviders.clear();
+  }
+  UiaDisconnectAllProviders();
 }
+
+ElementProvider::ElementProvider(uint32_t id, HWND window, bool isRoot)
+: mId(id),
+  mWindow(window),
+  mIsRoot(isRoot)
+{
+}
+
+ElementProvider::~ElementProvider()
+{
+  std::lock_guard<std::mutex> lock(gProvidersMutex);
+
+  auto iter = gProviders.find(mId);
+  if(iter != gProviders.end() && iter->second == this)
+  {
+    gProviders.erase(iter);
+  }
+}
+
+HRESULT ElementProvider::WithAccessible(std::function<HRESULT(Accessible&)> function)
+{
+  return RunOnEventThread(mWindow, [this, &function]() -> HRESULT
+  {
+    auto accessible = GetAccessibleById(mId);
+    if(!accessible)
+    {
+      return ELEMENT_NOT_AVAILABLE;
+    }
+    return function(*accessible);
+  });
+}
+
+bool ElementProvider::SupportsPattern(Accessible& accessible, PATTERNID patternId) const
+{
+  const Role role   = accessible.GetRole();
+  const auto states = accessible.GetStates();
+
+  switch(patternId)
+  {
+    case UIA_InvokePatternId:
+    {
+      // Toggles, radio buttons and expanders are operated through their own patterns.
+      if(IsToggleRole(role) || IsRadioRole(role) || states[State::CHECKABLE] || states[State::EXPANDABLE])
+      {
+        return false;
+      }
+      return HasAction(accessible, "activate") && (IsInvokeRole(role) || states[State::FOCUSABLE]);
+    }
+
+    case UIA_TogglePatternId:
+    {
+      return !IsRadioRole(role) && (IsToggleRole(role) || states[State::CHECKABLE]);
+    }
+
+    case UIA_ValuePatternId:
+    {
+      if(accessible.GetFeature<Value>())
+      {
+        return false;
+      }
+      return accessible.GetFeature<EditableText>() || IsEditableTextRole(role) || role == Role::COMBO_BOX;
+    }
+
+    case UIA_RangeValuePatternId:
+    {
+      return static_cast<bool>(accessible.GetFeature<Value>());
+    }
+
+    case UIA_ExpandCollapsePatternId:
+    {
+      return states[State::EXPANDABLE];
+    }
+
+    case UIA_SelectionItemPatternId:
+    {
+      return IsRadioRole(role) || states[State::SELECTABLE] || GetSelectionContainer(accessible) != nullptr;
+    }
+
+    case UIA_SelectionPatternId:
+    {
+      return static_cast<bool>(accessible.GetFeature<Selection>());
+    }
+
+    case UIA_TextPatternId:
+    {
+      return static_cast<bool>(accessible.GetFeature<Text>());
+    }
+
+    default:
+    {
+      return false;
+    }
+  }
+}
+
+// IUnknown
 
 HRESULT STDMETHODCALLTYPE ElementProvider::QueryInterface(REFIID iid, void** object)
 {
@@ -217,6 +561,38 @@ HRESULT STDMETHODCALLTYPE ElementProvider::QueryInterface(REFIID iid, void** obj
   else if(iid == IID_IRawElementProviderFragment)
   {
     *object = static_cast<IRawElementProviderFragment*>(this);
+  }
+  else if(iid == IID_IRawElementProviderFragmentRoot && mIsRoot)
+  {
+    *object = static_cast<IRawElementProviderFragmentRoot*>(this);
+  }
+  else if(iid == IID_IInvokeProvider)
+  {
+    *object = static_cast<IInvokeProvider*>(this);
+  }
+  else if(iid == IID_IToggleProvider)
+  {
+    *object = static_cast<IToggleProvider*>(this);
+  }
+  else if(iid == IID_IValueProvider)
+  {
+    *object = static_cast<IValueProvider*>(this);
+  }
+  else if(iid == IID_IRangeValueProvider)
+  {
+    *object = static_cast<IRangeValueProvider*>(this);
+  }
+  else if(iid == IID_IExpandCollapseProvider)
+  {
+    *object = static_cast<IExpandCollapseProvider*>(this);
+  }
+  else if(iid == IID_ISelectionItemProvider)
+  {
+    *object = static_cast<ISelectionItemProvider*>(this);
+  }
+  else if(iid == IID_ISelectionProvider)
+  {
+    *object = static_cast<ISelectionProvider*>(this);
   }
   else
   {
@@ -237,6 +613,8 @@ ULONG STDMETHODCALLTYPE ElementProvider::Release()
   return InternalRelease();
 }
 
+// IRawElementProviderSimple
+
 HRESULT STDMETHODCALLTYPE ElementProvider::get_ProviderOptions(ProviderOptions* options)
 {
   if(!options)
@@ -244,8 +622,8 @@ HRESULT STDMETHODCALLTYPE ElementProvider::get_ProviderOptions(ProviderOptions* 
     return E_POINTER;
   }
 
-  // The scene graph is read on the event thread, to which the providers marshal
-  // themselves, so UI Automation must not be asked to do any threading on their behalf.
+  // The providers marshal themselves to the event thread, so UI Automation must not be
+  // asked to do any threading on their behalf.
   *options = ProviderOptions_ServerSideProvider;
   return S_OK;
 }
@@ -257,10 +635,238 @@ HRESULT STDMETHODCALLTYPE ElementProvider::GetPatternProvider(PATTERNID patternI
     return E_POINTER;
   }
 
-  // Control patterns follow from the interfaces an Accessible implements (Action, Value,
-  // Text and the rest), which this provider does not publish yet.
   *provider = nullptr;
-  return S_OK;
+
+  return WithAccessible([this, patternId, provider](Accessible& accessible) -> HRESULT
+  {
+    if(!SupportsPattern(accessible, patternId))
+    {
+      return S_OK;
+    }
+
+    if(patternId == UIA_TextPatternId)
+    {
+      *provider = static_cast<ITextProvider*>(TextProvider::New(mId, mWindow));
+      return S_OK;
+    }
+
+    // Every other pattern is implemented by the provider itself.
+    switch(patternId)
+    {
+      case UIA_InvokePatternId:
+        *provider = static_cast<IInvokeProvider*>(this);
+        break;
+      case UIA_TogglePatternId:
+        *provider = static_cast<IToggleProvider*>(this);
+        break;
+      case UIA_ValuePatternId:
+        *provider = static_cast<IValueProvider*>(this);
+        break;
+      case UIA_RangeValuePatternId:
+        *provider = static_cast<IRangeValueProvider*>(this);
+        break;
+      case UIA_ExpandCollapsePatternId:
+        *provider = static_cast<IExpandCollapseProvider*>(this);
+        break;
+      case UIA_SelectionItemPatternId:
+        *provider = static_cast<ISelectionItemProvider*>(this);
+        break;
+      case UIA_SelectionPatternId:
+        *provider = static_cast<ISelectionProvider*>(this);
+        break;
+      default:
+        return S_OK;
+    }
+
+    AddRef();
+    return S_OK;
+  });
+}
+
+HRESULT ElementProvider::GetPropertyValueOnEventThread(Accessible& accessible, PROPERTYID propertyId, VARIANT* value)
+{
+  VariantInit(value);
+
+  const Role role = accessible.GetRole();
+
+  switch(propertyId)
+  {
+    case UIA_NamePropertyId:
+    {
+      // The root layer is named after the window it fills, which the user knows by title.
+      std::string name = mIsRoot ? GetWindowTitle(mWindow) : std::string{};
+      if(name.empty())
+      {
+        name = accessible.GetName();
+      }
+      return MakeVariantString(name, value);
+    }
+
+    case UIA_FullDescriptionPropertyId:
+    case UIA_HelpTextPropertyId:
+    {
+      return MakeVariantString(accessible.GetDescription(), value);
+    }
+
+    case UIA_ControlTypePropertyId:
+    {
+      MakeVariantInt(static_cast<int>(mIsRoot ? UIA_PaneControlTypeId : GetControlType(role)), value);
+      return S_OK;
+    }
+
+    case UIA_LocalizedControlTypePropertyId:
+    {
+      std::string localized = GetLocalizedControlType(role);
+      if(localized.empty() && !mIsRoot && GetControlType(role) == UIA_CustomControlTypeId)
+      {
+        localized = accessible.GetLocalizedRoleName();
+      }
+      return MakeVariantString(localized, value);
+    }
+
+    case UIA_ClassNamePropertyId:
+    {
+      return MakeVariantString(accessible.GetRoleName(), value);
+    }
+
+    case UIA_AutomationIdPropertyId:
+    {
+      Dali::Actor actor = accessible.GetInternalActor();
+      return MakeVariantString(actor ? Dali::Integration::ToStdString(actor.GetProperty<Dali::String>(Dali::Actor::Property::NAME)) : std::string{}, value);
+    }
+
+    case UIA_FrameworkIdPropertyId:
+    case UIA_ProviderDescriptionPropertyId:
+    {
+      return MakeVariantString("DALi", value);
+    }
+
+    case UIA_IsControlElementPropertyId:
+    case UIA_IsContentElementPropertyId:
+    {
+      MakeVariantBool(IsControlElement(accessible, mIsRoot), value);
+      return S_OK;
+    }
+
+    case UIA_IsPasswordPropertyId:
+    {
+      MakeVariantBool(role == Role::PASSWORD_TEXT, value);
+      return S_OK;
+    }
+
+    case UIA_IsEnabledPropertyId:
+    {
+      const auto states = accessible.GetStates();
+      MakeVariantBool(states[State::ENABLED] && states[State::SENSITIVE], value);
+      return S_OK;
+    }
+
+    case UIA_IsKeyboardFocusablePropertyId:
+    {
+      MakeVariantBool(accessible.GetStates()[State::FOCUSABLE], value);
+      return S_OK;
+    }
+
+    case UIA_HasKeyboardFocusPropertyId:
+    {
+      MakeVariantBool(GetFocusedAccessibleId() == mId || accessible.GetStates()[State::FOCUSED], value);
+      return S_OK;
+    }
+
+    case UIA_IsOffscreenPropertyId:
+    {
+      MakeVariantBool(!accessible.GetStates()[State::SHOWING], value);
+      return S_OK;
+    }
+
+    case UIA_IsRequiredForFormPropertyId:
+    {
+      MakeVariantBool(accessible.GetStates()[State::REQUIRED], value);
+      return S_OK;
+    }
+
+    case UIA_OrientationPropertyId:
+    {
+      const auto states = accessible.GetStates();
+      MakeVariantInt(states[State::HORIZONTAL] ? OrientationType_Horizontal : (states[State::VERTICAL] ? OrientationType_Vertical : OrientationType_None), value);
+      return S_OK;
+    }
+
+#ifdef UIA_IsDialogPropertyId
+    case UIA_IsDialogPropertyId:
+    {
+      MakeVariantBool(role == Role::DIALOG || role == Role::ALERT, value);
+      return S_OK;
+    }
+#endif
+
+    case UIA_LabeledByPropertyId:
+    {
+      for(auto& relation : accessible.GetRelationSet())
+      {
+        if(relation.mRelationType == RelationType::LABELLED_BY && !relation.mTargets.empty())
+        {
+          MakeVariantUnknown(static_cast<IRawElementProviderSimple*>(ElementProvider::Get(relation.mTargets.front(), mWindow)), value);
+          break;
+        }
+      }
+      return S_OK;
+    }
+
+    // Pattern properties, answered here so that property change events can carry them.
+
+    case UIA_ToggleToggleStatePropertyId:
+    {
+      if(SupportsPattern(accessible, UIA_TogglePatternId))
+      {
+        MakeVariantInt(GetToggleState(accessible), value);
+      }
+      return S_OK;
+    }
+
+    case UIA_ExpandCollapseExpandCollapseStatePropertyId:
+    {
+      if(SupportsPattern(accessible, UIA_ExpandCollapsePatternId))
+      {
+        MakeVariantInt(GetExpandCollapseState(accessible), value);
+      }
+      return S_OK;
+    }
+
+    case UIA_SelectionItemIsSelectedPropertyId:
+    {
+      if(SupportsPattern(accessible, UIA_SelectionItemPatternId))
+      {
+        MakeVariantBool(IsItemSelected(accessible), value);
+      }
+      return S_OK;
+    }
+
+    case UIA_ValueValuePropertyId:
+    {
+      if(SupportsPattern(accessible, UIA_ValuePatternId))
+      {
+        return MakeVariantString(GetValueString(accessible), value);
+      }
+      return S_OK;
+    }
+
+    case UIA_RangeValueValuePropertyId:
+    {
+      if(auto rangeValue = accessible.GetFeature<Value>())
+      {
+        MakeVariantDouble(rangeValue->GetCurrent(), value);
+      }
+      return S_OK;
+    }
+
+    default:
+    {
+      // VT_EMPTY tells UI Automation that the property is not supported, so that it
+      // falls back to its own default rather than reporting a blank value.
+      return S_OK;
+    }
+  }
 }
 
 HRESULT STDMETHODCALLTYPE ElementProvider::GetPropertyValue(PROPERTYID propertyId, VARIANT* value)
@@ -272,107 +878,8 @@ HRESULT STDMETHODCALLTYPE ElementProvider::GetPropertyValue(PROPERTYID propertyI
 
   VariantInit(value);
 
-  return RunOnEventThread([this, propertyId, value]() -> HRESULT
-  {
-    auto accessible = Lock();
-    if(!accessible)
-    {
-      return UIA_E_ELEMENTNOTAVAILABLE;
-    }
-
-    const Role role = accessible->GetRole();
-
-    switch(propertyId)
-    {
-      case UIA_NamePropertyId:
-      {
-        std::string name = accessible->GetName();
-        if(name.empty() && IsFragmentRoot())
-        {
-          name = GetWindowTitle(mWindow);
-        }
-        return MakeVariantString(name, value);
-      }
-
-      case UIA_FullDescriptionPropertyId:
-      case UIA_HelpTextPropertyId:
-      {
-        return MakeVariantString(accessible->GetDescription(), value);
-      }
-
-      case UIA_ControlTypePropertyId:
-      {
-        MakeVariantInt(static_cast<int>(GetControlType(role)), value);
-        return S_OK;
-      }
-
-      case UIA_LocalizedControlTypePropertyId:
-      {
-        return MakeVariantString(GetLocalizedControlType(role), value);
-      }
-
-      case UIA_ClassNamePropertyId:
-      {
-        return MakeVariantString(accessible->GetRoleName(), value);
-      }
-
-      case UIA_AutomationIdPropertyId:
-      {
-        Dali::Actor actor = accessible->GetInternalActor();
-        return MakeVariantString(actor ? actor.GetProperty<std::string>(Dali::Actor::Property::NAME) : std::string{}, value);
-      }
-
-      case UIA_ProviderDescriptionPropertyId:
-      {
-        return MakeVariantString("DALi", value);
-      }
-
-      case UIA_IsControlElementPropertyId:
-      case UIA_IsContentElementPropertyId:
-      {
-        MakeVariantBool(true, value);
-        return S_OK;
-      }
-
-      case UIA_IsPasswordPropertyId:
-      {
-        MakeVariantBool(role == Role::PASSWORD_TEXT, value);
-        return S_OK;
-      }
-
-      case UIA_IsEnabledPropertyId:
-      {
-        auto states = accessible->GetStates();
-        MakeVariantBool(states[State::ENABLED] && states[State::SENSITIVE], value);
-        return S_OK;
-      }
-
-      case UIA_IsKeyboardFocusablePropertyId:
-      {
-        MakeVariantBool(accessible->GetStates()[State::FOCUSABLE], value);
-        return S_OK;
-      }
-
-      case UIA_HasKeyboardFocusPropertyId:
-      {
-        MakeVariantBool(accessible->GetStates()[State::FOCUSED], value);
-        return S_OK;
-      }
-
-      case UIA_IsOffscreenPropertyId:
-      {
-        MakeVariantBool(!accessible->GetStates()[State::SHOWING], value);
-        return S_OK;
-      }
-
-      default:
-      {
-        // VT_EMPTY tells UI Automation that the property is not supported, so that it
-        // falls back to its own default rather than reporting a blank value.
-        return S_OK;
-      }
-    }
-  });
+  return WithAccessible([this, propertyId, value](Accessible& accessible)
+  { return GetPropertyValueOnEventThread(accessible, propertyId, value); });
 }
 
 HRESULT STDMETHODCALLTYPE ElementProvider::get_HostRawElementProvider(IRawElementProviderSimple** provider)
@@ -386,13 +893,15 @@ HRESULT STDMETHODCALLTYPE ElementProvider::get_HostRawElementProvider(IRawElemen
 
   // Only the fragment root is backed by a window; the fragments below it are drawn by
   // DALi and have no window of their own.
-  if(!IsFragmentRoot())
+  if(!mIsRoot)
   {
     return S_OK;
   }
 
   return UiaHostProviderFromHwnd(mWindow, provider);
 }
+
+// IRawElementProviderFragment
 
 HRESULT STDMETHODCALLTYPE ElementProvider::Navigate(NavigateDirection direction, IRawElementProviderFragment** provider)
 {
@@ -403,14 +912,8 @@ HRESULT STDMETHODCALLTYPE ElementProvider::Navigate(NavigateDirection direction,
 
   *provider = nullptr;
 
-  return RunOnEventThread([this, direction, provider]() -> HRESULT
+  return WithAccessible([this, direction, provider](Accessible& accessible) -> HRESULT
   {
-    auto accessible = Lock();
-    if(!accessible)
-    {
-      return UIA_E_ELEMENTNOTAVAILABLE;
-    }
-
     Accessible* target = nullptr;
 
     switch(direction)
@@ -418,29 +921,20 @@ HRESULT STDMETHODCALLTYPE ElementProvider::Navigate(NavigateDirection direction,
       case NavigateDirection_Parent:
       {
         // Whatever sits above a fragment root is reached through the host provider.
-        if(!IsFragmentRoot())
+        if(!mIsRoot)
         {
-          target = accessible->GetParent();
+          target = accessible.GetParent();
         }
         break;
       }
 
       case NavigateDirection_FirstChild:
-      {
-        std::vector<Accessible*> children = accessible->GetChildren();
-        if(!children.empty())
-        {
-          target = children.front();
-        }
-        break;
-      }
-
       case NavigateDirection_LastChild:
       {
-        std::vector<Accessible*> children = accessible->GetChildren();
+        std::vector<Accessible*> children = GetPublishedChildren(accessible);
         if(!children.empty())
         {
-          target = children.back();
+          target = direction == NavigateDirection_FirstChild ? children.front() : children.back();
         }
         break;
       }
@@ -448,14 +942,14 @@ HRESULT STDMETHODCALLTYPE ElementProvider::Navigate(NavigateDirection direction,
       case NavigateDirection_NextSibling:
       case NavigateDirection_PreviousSibling:
       {
-        Accessible* parent = IsFragmentRoot() ? nullptr : accessible->GetParent();
+        Accessible* parent = mIsRoot ? nullptr : accessible.GetParent();
         if(!parent)
         {
           break;
         }
 
-        std::vector<Accessible*> siblings = parent->GetChildren();
-        auto                     self     = std::find(siblings.begin(), siblings.end(), accessible.Get());
+        std::vector<Accessible*> siblings = GetPublishedChildren(*parent);
+        auto                     self     = std::find(siblings.begin(), siblings.end(), &accessible);
         if(self == siblings.end())
         {
           break;
@@ -500,25 +994,16 @@ HRESULT STDMETHODCALLTYPE ElementProvider::GetRuntimeId(SAFEARRAY** runtimeId)
   *runtimeId = nullptr;
 
   // A fragment root is identified by its window, which UI Automation already knows.
-  if(IsFragmentRoot())
+  if(mIsRoot)
   {
     return S_OK;
   }
 
-  return RunOnEventThread([this, runtimeId]() -> HRESULT
-  {
-    auto accessible = Lock();
-    if(!accessible)
-    {
-      return UIA_E_ELEMENTNOTAVAILABLE;
-    }
+  // UiaAppendRuntimeId asks UI Automation to prepend the runtime id of the fragment root,
+  // which makes the actor id unique across windows and processes.
+  const int identifier[] = {UiaAppendRuntimeId, static_cast<int>(mId)};
 
-    // UiaAppendRuntimeId asks UI Automation to prepend the runtime id of the fragment
-    // root, which makes the actor id unique across windows and processes.
-    const int identifier[] = {UiaAppendRuntimeId, GetElementId(*accessible)};
-
-    return MakeRuntimeId(identifier, 2, runtimeId);
-  });
+  return MakeRuntimeId(identifier, 2, runtimeId);
 }
 
 HRESULT STDMETHODCALLTYPE ElementProvider::get_BoundingRectangle(UiaRect* rectangle)
@@ -530,15 +1015,20 @@ HRESULT STDMETHODCALLTYPE ElementProvider::get_BoundingRectangle(UiaRect* rectan
 
   *rectangle = UiaRect{0.0, 0.0, 0.0, 0.0};
 
-  return RunOnEventThread([this, rectangle]() -> HRESULT
+  // The fragment root takes the bounds of its window from the host provider.
+  if(mIsRoot)
   {
-    auto accessible = Lock();
-    if(!accessible)
+    return S_OK;
+  }
+
+  return WithAccessible([this, rectangle](Accessible& accessible) -> HRESULT
+  {
+    if(!accessible.GetStates()[State::SHOWING])
     {
-      return UIA_E_ELEMENTNOTAVAILABLE;
+      return S_OK;
     }
 
-    const Dali::Bounds extents = GetScreenExtents(*accessible, mWindow);
+    const Dali::Bounds extents = GetScreenExtents(accessible, mWindow);
 
     rectangle->left   = static_cast<double>(extents.x);
     rectangle->top    = static_cast<double>(extents.y);
@@ -563,15 +1053,9 @@ HRESULT STDMETHODCALLTYPE ElementProvider::GetEmbeddedFragmentRoots(SAFEARRAY** 
 
 HRESULT STDMETHODCALLTYPE ElementProvider::SetFocus()
 {
-  return RunOnEventThread([this]() -> HRESULT
+  return WithAccessible([](Accessible& accessible) -> HRESULT
   {
-    auto accessible = Lock();
-    if(!accessible)
-    {
-      return UIA_E_ELEMENTNOTAVAILABLE;
-    }
-
-    accessible->GrabFocus();
+    accessible.GrabFocus();
     return S_OK;
   });
 }
@@ -585,74 +1069,37 @@ HRESULT STDMETHODCALLTYPE ElementProvider::get_FragmentRoot(IRawElementProviderF
 
   *root = nullptr;
 
-  if(IsFragmentRoot())
+  if(mIsRoot)
   {
     return QueryInterface(IID_IRawElementProviderFragmentRoot, reinterpret_cast<void**>(root));
   }
 
-  HWND window = mWindow;
-
-  return RunOnEventThread([window, root]() -> HRESULT
+  return RunOnEventThread(mWindow, [this, root]() -> HRESULT
   {
-    auto accessible = FindWindowAccessible(reinterpret_cast<uintptr_t>(window));
+    Accessible* accessible = FindWindowAccessible(reinterpret_cast<uintptr_t>(mWindow));
     if(!accessible)
     {
-      return UIA_E_ELEMENTNOTAVAILABLE;
+      return ELEMENT_NOT_AVAILABLE;
     }
 
-    *root = static_cast<IRawElementProviderFragmentRoot*>(RootProvider::New(accessible, window));
+    ElementProvider* provider = ElementProvider::Get(accessible, mWindow);
+    if(!provider || !provider->mIsRoot)
+    {
+      if(provider)
+      {
+        provider->Release();
+      }
+      return ELEMENT_NOT_AVAILABLE;
+    }
+
+    *root = static_cast<IRawElementProviderFragmentRoot*>(provider);
     return S_OK;
   });
 }
 
-RootProvider::RootProvider(const Dali::SharedPtr<Accessible>& accessible, HWND window)
-: ElementProvider(accessible, window)
-{
-}
+// IRawElementProviderFragmentRoot
 
-RootProvider* RootProvider::New(const Dali::SharedPtr<Accessible>& accessible, HWND window)
-{
-  if(!accessible)
-  {
-    return nullptr;
-  }
-
-  return new RootProvider(accessible, window);
-}
-
-bool RootProvider::IsFragmentRoot() const
-{
-  return true;
-}
-
-HRESULT STDMETHODCALLTYPE RootProvider::QueryInterface(REFIID iid, void** object)
-{
-  if(!object)
-  {
-    return E_POINTER;
-  }
-
-  if(iid == IID_IRawElementProviderFragmentRoot)
-  {
-    *object = static_cast<IRawElementProviderFragmentRoot*>(this);
-    AddRef();
-    return S_OK;
-  }
-
-  return ElementProvider::QueryInterface(iid, object);
-}
-
-ULONG STDMETHODCALLTYPE RootProvider::AddRef()
-{
-  return InternalAddRef();
-}
-
-ULONG STDMETHODCALLTYPE RootProvider::Release()
-{
-  return InternalRelease();
-}
-
-HRESULT STDMETHODCALLTYPE RootProvider::ElementProviderFromPoint(double x, double y, IRawElementProviderFragment** provider)
+HRESULT STDMETHODCALLTYPE ElementProvider::ElementProviderFromPoint(double x, double y, IRawElementProviderFragment** provider)
 {
   if(!provider)
   {
@@ -661,42 +1108,449 @@ HRESULT STDMETHODCALLTYPE RootProvider::ElementProviderFromPoint(double x, doubl
 
   *provider = nullptr;
 
-  return RunOnEventThread([this, x, y, provider]() -> HRESULT
+  return WithAccessible([this, x, y, provider](Accessible& accessible) -> HRESULT
   {
-    auto accessible = Lock();
-    if(!accessible)
-    {
-      return UIA_E_ELEMENTNOTAVAILABLE;
-    }
-
     POINT origin{0, 0};
     if(!ClientToScreen(mWindow, &origin))
     {
-      return UIA_E_ELEMENTNOTAVAILABLE;
+      return ELEMENT_NOT_AVAILABLE;
     }
 
     const float windowX = static_cast<float>(x) - static_cast<float>(origin.x);
     const float windowY = static_cast<float>(y) - static_cast<float>(origin.y);
 
-    if(Accessible* target = HitTest(*accessible, windowX, windowY))
+    if(Accessible* target = HitTest(accessible, windowX, windowY))
     {
       *provider = MakeFragment(target, mWindow);
     }
 
-    // An empty reply means the point belongs to the fragment root itself.
+    if(!*provider)
+    {
+      // The point belongs to the fragment root itself.
+      *provider = static_cast<IRawElementProviderFragment*>(this);
+      AddRef();
+    }
+
     return S_OK;
   });
 }
 
-HRESULT STDMETHODCALLTYPE RootProvider::GetFocus(IRawElementProviderFragment** provider)
+HRESULT STDMETHODCALLTYPE ElementProvider::GetFocus(IRawElementProviderFragment** provider)
 {
   if(!provider)
   {
     return E_POINTER;
   }
 
-  // Focus is reported once the bridge tracks the highlighted and key input focused actor.
   *provider = nullptr;
+
+  return RunOnEventThread(mWindow, [this, provider]() -> HRESULT
+  {
+    const uint32_t focusedId = GetFocusedAccessibleId();
+    if(focusedId == 0u || focusedId == mId)
+    {
+      // Nothing inside the window has the focus, or the window itself has it.
+      return S_OK;
+    }
+
+    auto focused = GetAccessibleById(focusedId);
+    if(focused && GetNativeWindowHandle(focused.Get()) == reinterpret_cast<uintptr_t>(mWindow))
+    {
+      *provider = MakeFragment(focused.Get(), mWindow);
+    }
+    return S_OK;
+  });
+}
+
+// IInvokeProvider
+
+HRESULT STDMETHODCALLTYPE ElementProvider::Invoke()
+{
+  return WithAccessible([](Accessible& accessible) -> HRESULT
+  {
+    const auto states = accessible.GetStates();
+    if(!states[State::ENABLED] || !states[State::SENSITIVE])
+    {
+      return static_cast<HRESULT>(UIA_E_ELEMENTNOTENABLED);
+    }
+    return DoNamedAction(accessible, "activate") ? S_OK : INVALID_OPERATION;
+  });
+}
+
+// IToggleProvider
+
+HRESULT STDMETHODCALLTYPE ElementProvider::Toggle()
+{
+  return WithAccessible([](Accessible& accessible) -> HRESULT
+  {
+    const auto states = accessible.GetStates();
+    if(!states[State::ENABLED] || !states[State::SENSITIVE])
+    {
+      return static_cast<HRESULT>(UIA_E_ELEMENTNOTENABLED);
+    }
+    return DoNamedAction(accessible, "activate") ? S_OK : INVALID_OPERATION;
+  });
+}
+
+HRESULT STDMETHODCALLTYPE ElementProvider::get_ToggleState(ToggleState* state)
+{
+  if(!state)
+  {
+    return E_POINTER;
+  }
+
+  *state = ToggleState_Off;
+  return WithAccessible([state](Accessible& accessible) -> HRESULT
+  {
+    *state = GetToggleState(accessible);
+    return S_OK;
+  });
+}
+
+// IValueProvider
+
+HRESULT STDMETHODCALLTYPE ElementProvider::SetValue(LPCWSTR value)
+{
+  if(!value)
+  {
+    return E_INVALIDARG;
+  }
+
+  std::string utf8 = ToUtf8(value, -1);
+
+  return WithAccessible([&utf8](Accessible& accessible) -> HRESULT
+  {
+    if(IsValueReadOnly(accessible))
+    {
+      return static_cast<HRESULT>(UIA_E_ELEMENTNOTENABLED);
+    }
+
+    auto editable = accessible.GetFeature<EditableText>();
+    if(!editable)
+    {
+      return INVALID_OPERATION;
+    }
+    return editable->SetTextContents(utf8) ? S_OK : INVALID_OPERATION;
+  });
+}
+
+HRESULT STDMETHODCALLTYPE ElementProvider::get_Value(BSTR* value)
+{
+  if(!value)
+  {
+    return E_POINTER;
+  }
+
+  *value = nullptr;
+  return WithAccessible([value](Accessible& accessible) -> HRESULT
+  {
+    const std::string text = GetValueString(accessible);
+
+    // An empty value is still a value: UI Automation expects a BSTR here.
+    *value = text.empty() ? SysAllocString(L"") : MakeBstr(text);
+    return *value ? S_OK : E_OUTOFMEMORY;
+  });
+}
+
+HRESULT STDMETHODCALLTYPE ElementProvider::get_IsReadOnly(BOOL* readOnly)
+{
+  if(!readOnly)
+  {
+    return E_POINTER;
+  }
+
+  *readOnly = TRUE;
+  return WithAccessible([readOnly](Accessible& accessible) -> HRESULT
+  {
+    *readOnly = IsValueReadOnly(accessible) ? TRUE : FALSE;
+    return S_OK;
+  });
+}
+
+// IRangeValueProvider
+
+HRESULT STDMETHODCALLTYPE ElementProvider::SetValue(double value)
+{
+  return WithAccessible([value](Accessible& accessible) -> HRESULT
+  {
+    auto rangeValue = accessible.GetFeature<Value>();
+    if(!rangeValue)
+    {
+      return INVALID_OPERATION;
+    }
+    if(IsValueReadOnly(accessible))
+    {
+      return static_cast<HRESULT>(UIA_E_ELEMENTNOTENABLED);
+    }
+    if(value < rangeValue->GetMinimum() || value > rangeValue->GetMaximum())
+    {
+      return E_INVALIDARG;
+    }
+    return rangeValue->SetCurrent(value) ? S_OK : INVALID_OPERATION;
+  });
+}
+
+namespace
+{
+/**
+ * @brief Reads one number of the RangeValue pattern.
+ */
+HRESULT GetRangeNumber(ElementProvider& provider, double* result, double (*read)(Value&))
+{
+  if(!result)
+  {
+    return E_POINTER;
+  }
+
+  *result = 0.0;
+  return RunOnEventThread(provider.GetWindow(), [&provider, result, read]() -> HRESULT
+  {
+    auto accessible = GetAccessibleById(provider.GetId());
+    if(!accessible)
+    {
+      return ELEMENT_NOT_AVAILABLE;
+    }
+
+    auto rangeValue = accessible->GetFeature<Value>();
+    if(!rangeValue)
+    {
+      return INVALID_OPERATION;
+    }
+
+    *result = read(*rangeValue);
+    return S_OK;
+  });
+}
+} // unnamed namespace
+
+HRESULT STDMETHODCALLTYPE ElementProvider::get_Value(double* value)
+{
+  return GetRangeNumber(*this, value, [](Value& rangeValue)
+  { return rangeValue.GetCurrent(); });
+}
+
+HRESULT STDMETHODCALLTYPE ElementProvider::get_Maximum(double* value)
+{
+  return GetRangeNumber(*this, value, [](Value& rangeValue)
+  { return rangeValue.GetMaximum(); });
+}
+
+HRESULT STDMETHODCALLTYPE ElementProvider::get_Minimum(double* value)
+{
+  return GetRangeNumber(*this, value, [](Value& rangeValue)
+  { return rangeValue.GetMinimum(); });
+}
+
+HRESULT STDMETHODCALLTYPE ElementProvider::get_LargeChange(double* value)
+{
+  return GetRangeNumber(*this, value, [](Value& rangeValue)
+  { return std::min(GetSmallChange(rangeValue) * 10.0, std::max(rangeValue.GetMaximum() - rangeValue.GetMinimum(), 0.0)); });
+}
+
+HRESULT STDMETHODCALLTYPE ElementProvider::get_SmallChange(double* value)
+{
+  return GetRangeNumber(*this, value, [](Value& rangeValue)
+  { return GetSmallChange(rangeValue); });
+}
+
+// IExpandCollapseProvider
+
+HRESULT STDMETHODCALLTYPE ElementProvider::Expand()
+{
+  return WithAccessible([](Accessible& accessible) -> HRESULT
+  {
+    const ExpandCollapseState state = GetExpandCollapseState(accessible);
+    if(state == ExpandCollapseState_LeafNode)
+    {
+      return INVALID_OPERATION;
+    }
+    if(state == ExpandCollapseState_Expanded)
+    {
+      return S_OK;
+    }
+    return (DoNamedAction(accessible, "expand") || DoNamedAction(accessible, "activate")) ? S_OK : INVALID_OPERATION;
+  });
+}
+
+HRESULT STDMETHODCALLTYPE ElementProvider::Collapse()
+{
+  return WithAccessible([](Accessible& accessible) -> HRESULT
+  {
+    const ExpandCollapseState state = GetExpandCollapseState(accessible);
+    if(state == ExpandCollapseState_LeafNode)
+    {
+      return INVALID_OPERATION;
+    }
+    if(state == ExpandCollapseState_Collapsed)
+    {
+      return S_OK;
+    }
+    return (DoNamedAction(accessible, "collapse") || DoNamedAction(accessible, "activate")) ? S_OK : INVALID_OPERATION;
+  });
+}
+
+HRESULT STDMETHODCALLTYPE ElementProvider::get_ExpandCollapseState(ExpandCollapseState* state)
+{
+  if(!state)
+  {
+    return E_POINTER;
+  }
+
+  *state = ExpandCollapseState_LeafNode;
+  return WithAccessible([state](Accessible& accessible) -> HRESULT
+  {
+    *state = GetExpandCollapseState(accessible);
+    return S_OK;
+  });
+}
+
+// ISelectionItemProvider
+
+HRESULT STDMETHODCALLTYPE ElementProvider::Select()
+{
+  return WithAccessible([](Accessible& accessible) -> HRESULT
+  {
+    if(Accessible* container = GetSelectionContainer(accessible))
+    {
+      auto      selection = container->GetFeature<Selection>();
+      const int index     = GetChildIndex(*container, accessible);
+      if(index >= 0)
+      {
+        selection->ClearSelection();
+        return selection->SelectChild(index) ? S_OK : INVALID_OPERATION;
+      }
+    }
+
+    if(IsItemSelected(accessible))
+    {
+      return S_OK;
+    }
+    return DoNamedAction(accessible, "activate") ? S_OK : INVALID_OPERATION;
+  });
+}
+
+HRESULT STDMETHODCALLTYPE ElementProvider::AddToSelection()
+{
+  return WithAccessible([](Accessible& accessible) -> HRESULT
+  {
+    if(IsItemSelected(accessible))
+    {
+      return S_OK;
+    }
+
+    Accessible* container = GetSelectionContainer(accessible);
+    if(!container)
+    {
+      return INVALID_OPERATION;
+    }
+
+    const int index = GetChildIndex(*container, accessible);
+    return (index >= 0 && container->GetFeature<Selection>()->SelectChild(index)) ? S_OK : INVALID_OPERATION;
+  });
+}
+
+HRESULT STDMETHODCALLTYPE ElementProvider::RemoveFromSelection()
+{
+  return WithAccessible([](Accessible& accessible) -> HRESULT
+  {
+    if(!IsItemSelected(accessible))
+    {
+      return S_OK;
+    }
+
+    Accessible* container = GetSelectionContainer(accessible);
+    if(!container)
+    {
+      return INVALID_OPERATION;
+    }
+
+    const int index = GetChildIndex(*container, accessible);
+    return (index >= 0 && container->GetFeature<Selection>()->DeselectChild(index)) ? S_OK : INVALID_OPERATION;
+  });
+}
+
+HRESULT STDMETHODCALLTYPE ElementProvider::get_IsSelected(BOOL* selected)
+{
+  if(!selected)
+  {
+    return E_POINTER;
+  }
+
+  *selected = FALSE;
+  return WithAccessible([selected](Accessible& accessible) -> HRESULT
+  {
+    *selected = IsItemSelected(accessible) ? TRUE : FALSE;
+    return S_OK;
+  });
+}
+
+HRESULT STDMETHODCALLTYPE ElementProvider::get_SelectionContainer(IRawElementProviderSimple** container)
+{
+  if(!container)
+  {
+    return E_POINTER;
+  }
+
+  *container = nullptr;
+  return WithAccessible([this, container](Accessible& accessible) -> HRESULT
+  {
+    if(Accessible* parent = GetSelectionContainer(accessible))
+    {
+      *container = static_cast<IRawElementProviderSimple*>(ElementProvider::Get(parent, mWindow));
+    }
+    return S_OK;
+  });
+}
+
+// ISelectionProvider
+
+HRESULT STDMETHODCALLTYPE ElementProvider::GetSelection(SAFEARRAY** selection)
+{
+  if(!selection)
+  {
+    return E_POINTER;
+  }
+
+  *selection = nullptr;
+  return WithAccessible([this, selection](Accessible& accessible) -> HRESULT
+  {
+    std::vector<IUnknown*> selected;
+    if(auto feature = accessible.GetFeature<Selection>())
+    {
+      const int count = feature->GetSelectedChildrenCount();
+      for(int index = 0; index < count; ++index)
+      {
+        selected.push_back(static_cast<IRawElementProviderSimple*>(ElementProvider::Get(feature->GetSelectedChild(index), mWindow)));
+      }
+    }
+    return MakeUnknownArray(selected, selection);
+  });
+}
+
+HRESULT STDMETHODCALLTYPE ElementProvider::get_CanSelectMultiple(BOOL* canSelectMultiple)
+{
+  if(!canSelectMultiple)
+  {
+    return E_POINTER;
+  }
+
+  *canSelectMultiple = FALSE;
+  return WithAccessible([canSelectMultiple](Accessible& accessible) -> HRESULT
+  {
+    *canSelectMultiple = accessible.GetStates()[State::MULTI_SELECTABLE] ? TRUE : FALSE;
+    return S_OK;
+  });
+}
+
+HRESULT STDMETHODCALLTYPE ElementProvider::get_IsSelectionRequired(BOOL* selectionRequired)
+{
+  if(!selectionRequired)
+  {
+    return E_POINTER;
+  }
+
+  // DALi has no notion of a selection that must not become empty.
+  *selectionRequired = FALSE;
   return S_OK;
 }
 

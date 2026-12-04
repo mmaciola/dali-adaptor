@@ -26,34 +26,59 @@
 #include <dali/devel-api/atspi-interfaces/accessible.h>
 #include <dali/internal/accessibility/bridge/windows/uia-accessibility.h>
 
+/*
+ * Services of the UI Automation bridge used by the providers.
+ *
+ * Providers never hold on to an Accessible: they keep the id of the actor it describes and
+ * resolve it through the bridge on the event thread. An actor id is a plain integer, so a
+ * provider can be released on any RPC thread, and an id whose actor is gone simply stops
+ * resolving.
+ *
+ * Every function here must be called on the event thread.
+ */
 namespace DALI_NAMESPACE::Accessibility::Uia
 {
+/**
+ * @brief Gets the id that identifies @p accessible in the bridge.
+ *
+ * @param[in] accessible The accessible, may be null
+ * @return The actor id, or 0 when the accessible is not backed by an actor
+ */
+uint32_t GetAccessibleId(const Accessible* accessible);
+
+/**
+ * @brief Resolves an id returned by GetAccessibleId().
+ *
+ * @param[in] id The actor id
+ * @return The accessible, or an empty pointer when it no longer exists
+ */
+Dali::SharedPtr<Accessible> GetAccessibleById(uint32_t id);
+
+/**
+ * @brief Gets the native handle of the window @p accessible is shown in.
+ *
+ * @param[in] accessible The accessible, may be null
+ * @return The HWND as an integer, or 0 when it is not on a window
+ */
+uintptr_t GetNativeWindowHandle(const Accessible* accessible);
+
 /**
  * @brief Finds the top level accessible that belongs to a window.
  *
  * The bridge keeps the accessibles registered by Window::OnAccessibilityEnabled(), each of
- * which is the root layer of one DALi window. They are matched against @p window through
- * the native handle of the window the actor lives in.
+ * which is the root layer of one DALi window.
  *
  * @param[in] window The HWND to look up
- * @return The top level accessible of that window, or an empty pointer when the window has
- * not registered one (yet)
- *
- * @note Must be called on the event thread.
+ * @return The top level accessible of that window, or null when it registered none
  */
-Dali::SharedPtr<Accessible> FindWindowAccessible(uintptr_t window);
+Accessible* FindWindowAccessible(uintptr_t window);
 
 /**
- * @brief Recovers an owning pointer to an accessible the tree handed out as a raw pointer.
+ * @brief Gets the accessible that currently has the keyboard focus.
  *
- * The accessibility tree is traversed through raw pointers, but a provider has to keep a
- * weak reference to survive the actor it describes, which requires shared ownership.
- *
- * @param[in] accessible The accessible to look up
- * @return The owning pointer, or an empty pointer for an accessible that is not part of an
- * actor tree (and therefore cannot be published to UI Automation)
+ * @return Its id, or 0 when nothing is focused
  */
-Dali::SharedPtr<Accessible> ToOwningPtr(Accessible* accessible);
+uint32_t GetFocusedAccessibleId();
 
 } //namespace DALI_NAMESPACE::Accessibility::Uia
 

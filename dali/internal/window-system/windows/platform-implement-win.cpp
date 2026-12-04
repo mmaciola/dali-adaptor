@@ -81,6 +81,12 @@ LRESULT CALLBACK WinProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
     Dali::Accessibility::Uia::ExecuteSyncRequest(static_cast<uintptr_t>(wParam));
     return 0;
   }
+
+  if(uMsg == WM_DESTROY)
+  {
+    // Not consumed: the window procedure below still has to see the message.
+    Dali::Accessibility::Uia::HandleWindowDestroyed(reinterpret_cast<uintptr_t>(hWnd));
+  }
 #endif
 
   const auto windowHandle       = reinterpret_cast<WinWindowHandle>(hWnd);

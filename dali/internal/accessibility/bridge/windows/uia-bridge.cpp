@@ -29,14 +29,16 @@
 #include <vector>
 
 // INTERNAL INCLUDES
-#include <dali/devel-api/adaptor-framework/actor-accessible.h>
 #include <dali/devel-api/adaptor-framework/environment-variable.h>
+#include <dali/devel-api/atspi-interfaces/value.h>
 #include <dali/integration-api/debug.h>
 #include <dali/internal/accessibility/bridge/dummy/dummy-atspi.h>
-#include <dali/internal/accessibility/bridge/windows/uia-common.h>
-#include <dali/internal/accessibility/bridge/windows/uia-element-provider.h>
 #include <dali/internal/system/common/environment-variables.h>
 #include <dali/internal/window-system/windows/platform-implement-win.h>
+
+// Last: the Win32 headers it pulls in define macros (OPAQUE, interface) that break the
+// accessibility headers. @see uia-common.h
+#include <dali/internal/accessibility/bridge/windows/uia-element-provider.h>
 
 using Dali::Integration::Accessibility::Bridge;
 
@@ -44,14 +46,77 @@ namespace DALI_NAMESPACE::Accessibility::Uia
 {
 namespace
 {
+using Dali::Integration::Accessibility::State;
+
+/**
+ * @brief Signature of UiaRaiseNotificationEvent().
+ *
+ * Resolved at run time, as it only exists since Windows 10 version 1709. The enumerations
+ * are passed as plain integers so that this builds against older SDK headers as well.
+ */
+using RaiseNotificationEventFunction = HRESULT(WINAPI*)(IRawElementProviderSimple*, int, int, BSTR, BSTR);
+
+constexpr int NOTIFICATION_KIND_OTHER                    = 4; ///< NotificationKind_Other
+constexpr int NOTIFICATION_PROCESSING_ALL                = 2; ///< NotificationProcessing_All
+constexpr int NOTIFICATION_PROCESSING_IMPORTANT_MOST_REC = 1; ///< NotificationProcessing_ImportantMostRecent
+
+RaiseNotificationEventFunction GetRaiseNotificationEvent()
+{
+  static RaiseNotificationEventFunction function = []() -> RaiseNotificationEventFunction
+  {
+    HMODULE module = GetModuleHandleW(L"uiautomationcore.dll");
+    return module ? reinterpret_cast<RaiseNotificationEventFunction>(GetProcAddress(module, "UiaRaiseNotificationEvent")) : nullptr;
+  }();
+  return function;
+}
+
+/**
+ * @brief Owns one reference to a provider for the duration of a scope.
+ */
+struct ProviderReference
+{
+  explicit ProviderReference(ElementProvider* provider)
+  : mProvider(provider)
+  {
+  }
+
+  ~ProviderReference()
+  {
+    if(mProvider)
+    {
+      mProvider->Release();
+    }
+  }
+
+  ProviderReference(const ProviderReference&)            = delete;
+  ProviderReference& operator=(const ProviderReference&) = delete;
+
+  explicit operator bool() const
+  {
+    return mProvider != nullptr;
+  }
+
+  ElementProvider* operator->() const
+  {
+    return mProvider;
+  }
+
+  IRawElementProviderSimple* Simple() const
+  {
+    return static_cast<IRawElementProviderSimple*>(mProvider);
+  }
+
+  ElementProvider* mProvider;
+};
+
 /**
  * @brief Publishes the DALi accessibility tree through UI Automation.
  *
  * Unlike the AT-SPI bridge, which has to register itself on a bus and mirror the tree over
  * D-Bus, a UI Automation provider is pulled: the client asks the window for a provider
- * (WM_GETOBJECT) and walks the tree from there. The bridge therefore only has to own the
- * accessible objects, know which accessible is the root of which window, and - from the
- * event support stage onwards - raise the events that tell a client to query again.
+ * (WM_GETOBJECT) and walks the tree from there. The bridge therefore owns the accessible
+ * objects, knows which accessible is the root of which window, tracks the focus and turns
+ * the DALi accessibility events into UI Automation events.
  */
 class BridgeUia : public Bridge
 {
@@ -76,13 +141,20 @@ public:
     ForceUp();
   }
 
-  /**
-   * @brief Gets the accessibles registered as the root of a window.
-   * @return The top level accessibles, in registration order
-   */
   const std::vector<Accessible*>& GetTopLevelWindows() const
   {
     return mTopLevelWindows;
+  }
+
+  uint32_t GetFocusedId() const
+  {
+    return mFocusedId;
+  }
+
+  Dali::SharedPtr<Accessible> GetAccessibleById(uint32_t id) const
+  {
+    const auto iter = mAccessibles.find(id);
+    return iter != mAccessibles.end() ? iter->second : Dali::SharedPtr<Accessible>();
   }
 
   // Accessible registry
@@ -95,6 +167,17 @@ public:
 
   void RemoveAccessible(uint32_t actorId) override
   {
+    if(mFocusedId == actorId)
+    {
+      mFocusedId = 0u;
+    }
+
+    // A client may still hold the provider; disconnecting makes it drop the element.
+    if(mIsEnabled)
+    {
+      ElementProvider::Disconnect(actorId);
+    }
+
     mAccessibles.erase(actorId);
   }
 
@@ -105,10 +188,7 @@ public:
       return {};
     }
 
-    const uint32_t actorId = static_cast<uint32_t>(actor.GetProperty<int>(Dali::Actor::Property::ID));
-    const auto     iter    = mAccessibles.find(actorId);
-
-    return iter != mAccessibles.end() ? iter->second : Dali::SharedPtr<Accessible>();
+    return GetAccessibleById(static_cast<uint32_t>(actor.GetProperty<int>(Dali::Actor::Property::ID)));
   }
 
   Dali::SharedPtr<Accessible> GetAccessible(const std::string& path) const override
@@ -120,9 +200,7 @@ public:
       return {};
     }
 
-    const auto iter = mAccessibles.find(actorId);
-
-    return iter != mAccessibles.end() ? iter->second : Dali::SharedPtr<Accessible>();
+    return GetAccessibleById(actorId);
   }
 
   bool ShouldIncludeHidden() const override
@@ -178,8 +256,7 @@ public:
   void Initialize() override
   {
     // The bridge is brought up by the first WM_GETOBJECT rather than here: a UI Automation
-    // provider is only ever asked for by a client, and answering that message is also the
-    // point at which the window serving accessibility requests becomes known.
+    // provider is only ever asked for by a client.
     mIsApplicationRunning = true;
   }
 
@@ -216,9 +293,12 @@ public:
     mIsEnabled = false;
     mDisabledSignal.Emit();
 
+    ElementProvider::DisconnectAll();
+
     mTopLevelWindows.clear();
     mAccessibles.clear();
-    mData = {};
+    mFocusedId = 0u;
+    mData      = {};
   }
 
   void ApplicationPaused() override
@@ -266,8 +346,8 @@ public:
 
   // Window notifications
   //
-  // UI Automation learns about these through the window itself, so nothing has to be
-  // forwarded until the bridge raises automation events.
+  // The window itself is published by its host provider, which raises the window events.
+  // Only the focus inside the window has to be reported, as the host knows nothing of it.
 
   void WindowCreated(Dali::Window window) override
   {
@@ -283,6 +363,10 @@ public:
 
   void WindowFocused(Dali::Window window) override
   {
+    if(auto focused = GetAccessibleById(mFocusedId))
+    {
+      RaiseEvent(focused.Get(), UIA_AutomationFocusChangedEventId);
+    }
   }
 
   void WindowUnfocused(Dali::Window window) override
@@ -302,24 +386,30 @@ public:
   }
 
   // Events
-  //
-  // A UI Automation client re-queries a property when it is told that the property
-  // changed, so these turn into UiaRaiseAutomationEvent() calls once event support lands.
 
   void EmitCursorMoved(Accessible* obj, unsigned int cursorPosition) override
   {
+    RaiseEvent(obj, UIA_Text_TextSelectionChangedEventId);
   }
 
   void EmitActiveDescendantChanged(Accessible* obj, Accessible* child) override
   {
+    if(const uint32_t id = GetAccessibleId(child))
+    {
+      mFocusedId = id;
+      RaiseEvent(child, UIA_AutomationFocusChangedEventId);
+    }
   }
 
   void EmitTextChanged(Accessible* obj, Dali::Devel::Accessibility::TextChangedState state, unsigned int position, unsigned int length, const std::string& content) override
   {
+    RaiseEvent(obj, UIA_Text_TextChangedEventId);
+    RaiseProperty(obj, UIA_ValueValuePropertyId);
   }
 
   void EmitMovedOutOfScreen(Accessible* obj, Dali::Devel::Accessibility::ScreenRelativeMoveType type) override
   {
+    RaiseProperty(obj, UIA_IsOffscreenPropertyId);
   }
 
   void EmitScrollStarted(Accessible* obj) override
@@ -328,22 +418,142 @@ public:
 
   void EmitScrollFinished(Accessible* obj) override
   {
+    // What is on screen below a scrolled container changed.
+    RaiseStructureChanged(obj);
   }
 
   void EmitStateChanged(Dali::SharedPtr<Accessible> obj, Dali::Integration::Accessibility::State state, int newValue, int reserved) override
   {
+    Accessible* accessible = obj.Get();
+    if(!accessible)
+    {
+      return;
+    }
+
+    switch(state)
+    {
+      case State::FOCUSED:
+      {
+        const uint32_t id = GetAccessibleId(accessible);
+        if(newValue)
+        {
+          mFocusedId = id;
+          RaiseProperty(accessible, UIA_HasKeyboardFocusPropertyId);
+          RaiseEvent(accessible, UIA_AutomationFocusChangedEventId);
+        }
+        else if(mFocusedId == id)
+        {
+          mFocusedId = 0u;
+          RaiseProperty(accessible, UIA_HasKeyboardFocusPropertyId);
+        }
+        break;
+      }
+
+      case State::CHECKED:
+      case State::PRESSED:
+      case State::INDETERMINATE:
+      {
+        RaiseProperty(accessible, UIA_ToggleToggleStatePropertyId);
+        RaiseProperty(accessible, UIA_SelectionItemIsSelectedPropertyId);
+        if(state == State::CHECKED && newValue)
+        {
+          RaiseEvent(accessible, UIA_SelectionItem_ElementSelectedEventId);
+        }
+        break;
+      }
+
+      case State::SELECTED:
+      {
+        RaiseProperty(accessible, UIA_SelectionItemIsSelectedPropertyId);
+        RaiseEvent(accessible, newValue ? UIA_SelectionItem_ElementSelectedEventId : UIA_SelectionItem_ElementRemovedFromSelectionEventId);
+        break;
+      }
+
+      case State::EXPANDED:
+      {
+        RaiseProperty(accessible, UIA_ExpandCollapseExpandCollapseStatePropertyId);
+        break;
+      }
+
+      case State::ENABLED:
+      case State::SENSITIVE:
+      {
+        RaiseProperty(accessible, UIA_IsEnabledPropertyId);
+        break;
+      }
+
+      case State::FOCUSABLE:
+      {
+        RaiseProperty(accessible, UIA_IsKeyboardFocusablePropertyId);
+        break;
+      }
+
+      case State::SHOWING:
+      case State::VISIBLE:
+      {
+        RaiseProperty(accessible, UIA_IsOffscreenPropertyId);
+        RaiseStructureChanged(accessible->GetParent());
+        break;
+      }
+
+      default:
+      {
+        break;
+      }
+    }
   }
 
   void Emit(Accessible* obj, Dali::Devel::Accessibility::WindowEvent event, unsigned int detail) override
   {
+    // Window events are raised by the host provider of the window.
   }
 
   void Emit(Dali::SharedPtr<Accessible> obj, Dali::Devel::Accessibility::ObjectPropertyChangeEvent event) override
   {
+    using Dali::Devel::Accessibility::ObjectPropertyChangeEvent;
+
+    Accessible* accessible = obj.Get();
+    if(!accessible)
+    {
+      return;
+    }
+
+    switch(event)
+    {
+      case ObjectPropertyChangeEvent::NAME:
+      {
+        RaiseProperty(accessible, UIA_NamePropertyId);
+        break;
+      }
+      case ObjectPropertyChangeEvent::DESCRIPTION:
+      {
+        RaiseProperty(accessible, UIA_FullDescriptionPropertyId);
+        RaiseProperty(accessible, UIA_HelpTextPropertyId);
+        break;
+      }
+      case ObjectPropertyChangeEvent::VALUE:
+      {
+        RaiseProperty(accessible, accessible->GetFeature<Value>() ? UIA_RangeValueValuePropertyId : UIA_ValueValuePropertyId);
+        break;
+      }
+      case ObjectPropertyChangeEvent::ROLE:
+      {
+        RaiseProperty(accessible, UIA_ControlTypePropertyId);
+        RaiseProperty(accessible, UIA_LocalizedControlTypePropertyId);
+        break;
+      }
+      case ObjectPropertyChangeEvent::PARENT:
+      {
+        RaiseStructureChanged(accessible->GetParent());
+        break;
+      }
+    }
   }
 
   void EmitBoundsChanged(Dali::SharedPtr<Accessible> obj, Dali::BoundsInteger rect) override
   {
+    // Clients read the bounds when they need them; reporting every layout change would
+    // flood them.
   }
 
   void EmitPostRender(Dali::SharedPtr<Accessible> obj) override
@@ -359,11 +569,38 @@ public:
 
   // Direct reading
   //
-  // Mapped onto UiaRaiseNotificationEvent() once event support lands; a UI Automation
-  // client owns its speech queue, so pausing and stopping it is not offered to providers.
+  // Mapped onto a notification event, which the screen reader speaks. A UI Automation
+  // client owns its speech queue and reports nothing back, so the reading callback is
+  // never called, and pausing and stopping are not offered to providers.
 
   void Say(const std::string& text, bool discardable, std::function<void(std::string)> callback) override
   {
+    auto raise = GetRaiseNotificationEvent();
+    if(!raise || text.empty() || !CanRaise())
+    {
+      return;
+    }
+
+    Accessible* source = GetAccessibleById(mFocusedId).Get();
+    if(!source && !mTopLevelWindows.empty())
+    {
+      source = mTopLevelWindows.front();
+    }
+
+    ProviderReference provider(ElementProvider::Get(source));
+    if(!provider)
+    {
+      return;
+    }
+
+    BSTR message  = MakeBstr(text);
+    BSTR activity = SysAllocString(L"DALi.Say");
+    if(message && activity)
+    {
+      raise(provider.Simple(), NOTIFICATION_KIND_OTHER, discardable ? NOTIFICATION_PROCESSING_IMPORTANT_MOST_REC : NOTIFICATION_PROCESSING_ALL, message, activity);
+    }
+    SysFreeString(message);
+    SysFreeString(activity);
   }
 
   void Pause() override
@@ -418,10 +655,81 @@ public:
   }
 
 private:
-  std::map<uint32_t, Dali::SharedPtr<Accessible>> mAccessibles;      ///< Actor id to accessible
-  std::vector<Accessible*>                        mTopLevelWindows;  ///< Root layer of each window
+  /**
+   * @brief Checks whether raising an event is worth the effort.
+   */
+  bool CanRaise() const
+  {
+    return mIsEnabled && UiaClientsAreListening() != FALSE;
+  }
+
+  /**
+   * @brief Raises an automation event on the provider of @p accessible.
+   */
+  void RaiseEvent(Accessible* accessible, EVENTID eventId)
+  {
+    if(!accessible || !CanRaise())
+    {
+      return;
+    }
+
+    ProviderReference provider(ElementProvider::Get(accessible));
+    if(provider)
+    {
+      UiaRaiseAutomationEvent(provider.Simple(), eventId);
+    }
+  }
+
+  /**
+   * @brief Reports the current value of a property of @p accessible.
+   *
+   * The previous value is not tracked; UI Automation accepts VT_EMPTY for it.
+   */
+  void RaiseProperty(Accessible* accessible, PROPERTYID propertyId)
+  {
+    if(!accessible || !CanRaise())
+    {
+      return;
+    }
+
+    ProviderReference provider(ElementProvider::Get(accessible));
+    if(!provider)
+    {
+      return;
+    }
+
+    VARIANT oldValue;
+    VARIANT newValue;
+    VariantInit(&oldValue);
+    if(SUCCEEDED(provider->GetPropertyValueOnEventThread(*accessible, propertyId, &newValue)) && newValue.vt != VT_EMPTY)
+    {
+      UiaRaiseAutomationPropertyChangedEvent(provider.Simple(), propertyId, oldValue, newValue);
+    }
+    VariantClear(&newValue);
+  }
+
+  /**
+   * @brief Tells clients that the children of @p accessible have to be read again.
+   */
+  void RaiseStructureChanged(Accessible* accessible)
+  {
+    if(!accessible || !CanRaise())
+    {
+      return;
+    }
+
+    ProviderReference provider(ElementProvider::Get(accessible));
+    if(provider)
+    {
+      UiaRaiseStructureChangedEvent(provider.Simple(), StructureChangeType_ChildrenInvalidated, nullptr, 0);
+    }
+  }
+
+  std::map<uint32_t, Dali::SharedPtr<Accessible>> mAccessibles;     ///< Actor id to accessible
+  std::vector<Accessible*>                        mTopLevelWindows; ///< Root layer of each window
   std::string                                     mApplicationName;
   std::string                                     mToolkitName{"dali"};
+  uint32_t                                        mFocusedId{0u}; ///< The accessible with the keyboard focus
   bool                                            mIsEnabled{false};
   bool                                            mIsApplicationRunning{false};
   bool                                            mIsScreenReaderSuppressed{false};
@@ -438,30 +746,6 @@ BridgeUia* GetBridgeUia()
   auto bridge = Bridge::GetCurrentBridge();
 
   return bridge ? dynamic_cast<BridgeUia*>(bridge.Get()) : nullptr;
-}
-
-/**
- * @brief Gets the native handle of the window @p actor belongs to.
- *
- * @param[in] actor The actor
- * @return The HWND as an integer, or 0 when the actor is not on a window
- */
-uintptr_t GetNativeWindowHandle(Dali::Actor actor)
-{
-  if(!actor)
-  {
-    return 0u;
-  }
-
-  Dali::Window window = Dali::Window::Get(actor);
-  if(!window)
-  {
-    return 0u;
-  }
-
-  Dali::Any handle = window.GetNativeHandle();
-
-  return handle.IsType<WinWindowHandle>() ? static_cast<uintptr_t>(Dali::AnyCast<WinWindowHandle>(handle)) : 0u;
 }
 
 bool gInitializedBridge = false;
@@ -488,33 +772,65 @@ Dali::SharedPtr<Bridge> CreateBridge()
 
 } // unnamed namespace
 
-Dali::SharedPtr<Accessible> ToOwningPtr(Accessible* accessible)
+uint32_t GetAccessibleId(const Accessible* accessible)
 {
-  if(auto* actorAccessible = dynamic_cast<ActorAccessible*>(accessible))
+  if(!accessible || accessible->IsProxy())
   {
-    return actorAccessible->SharedFromThis();
+    return 0u;
   }
 
-  return {};
+  Dali::Actor actor = accessible->GetInternalActor();
+  return actor ? static_cast<uint32_t>(actor.GetProperty<int>(Dali::Actor::Property::ID)) : 0u;
 }
 
-Dali::SharedPtr<Accessible> FindWindowAccessible(uintptr_t window)
+Dali::SharedPtr<Accessible> GetAccessibleById(uint32_t id)
+{
+  BridgeUia* bridge = GetBridgeUia();
+  return (bridge && id != 0u) ? bridge->GetAccessibleById(id) : Dali::SharedPtr<Accessible>();
+}
+
+uintptr_t GetNativeWindowHandle(const Accessible* accessible)
+{
+  Dali::Actor actor = accessible ? accessible->GetInternalActor() : Dali::Actor();
+  if(!actor)
+  {
+    return 0u;
+  }
+
+  Dali::Window window = Dali::Window::Get(actor);
+  if(!window)
+  {
+    return 0u;
+  }
+
+  Dali::Any handle = window.GetNativeHandle();
+
+  return handle.IsType<WinWindowHandle>() ? static_cast<uintptr_t>(Dali::AnyCast<WinWindowHandle>(handle)) : 0u;
+}
+
+Accessible* FindWindowAccessible(uintptr_t window)
 {
   BridgeUia* bridge = GetBridgeUia();
   if(!bridge || window == 0u)
   {
-    return {};
+    return nullptr;
   }
 
   for(Accessible* candidate : bridge->GetTopLevelWindows())
   {
-    if(candidate && GetNativeWindowHandle(candidate->GetInternalActor()) == window)
+    if(candidate && GetNativeWindowHandle(candidate) == window)
     {
-      return ToOwningPtr(candidate);
+      return candidate;
     }
   }
 
-  return {};
+  return nullptr;
+}
+
+uint32_t GetFocusedAccessibleId()
+{
+  BridgeUia* bridge = GetBridgeUia();
+  return bridge ? bridge->GetFocusedId() : 0u;
 }
 
 bool HandleGetObject(uintptr_t window, uintptr_t wParam, intptr_t lParam, intptr_t& result)
@@ -531,21 +847,17 @@ bool HandleGetObject(uintptr_t window, uintptr_t wParam, intptr_t lParam, intptr
     return false;
   }
 
-  HWND windowHandle = reinterpret_cast<HWND>(window);
-
-  // Remember the window before bringing the bridge up: the accessibles registered in
-  // response are read through requests marshalled to this window's thread.
-  SetProviderWindow(windowHandle);
   bridge->EnsureUp();
 
-  auto accessible = FindWindowAccessible(window);
+  HWND        windowHandle = reinterpret_cast<HWND>(window);
+  Accessible* accessible   = FindWindowAccessible(window);
   if(!accessible)
   {
     DALI_LOG_DEBUG_INFO("No accessible is registered for the window that was asked for a provider\n");
     return false;
   }
 
-  RootProvider* root = RootProvider::New(accessible, windowHandle);
+  ElementProvider* root = ElementProvider::Get(accessible, windowHandle);
   if(!root)
   {
     return false;
@@ -555,6 +867,12 @@ bool HandleGetObject(uintptr_t window, uintptr_t wParam, intptr_t lParam, intptr
   root->Release();
 
   return true;
+}
+
+void HandleWindowDestroyed(uintptr_t window)
+{
+  // Releases the references UI Automation holds on the providers of this window.
+  UiaReturnRawElementProvider(reinterpret_cast<HWND>(window), 0, 0, nullptr);
 }
 
 } //namespace DALI_NAMESPACE::Accessibility::Uia
